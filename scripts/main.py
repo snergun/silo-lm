@@ -376,14 +376,18 @@ def process(args, lm, task, subset):
                 val_targets[start:end], dstore_targets, ks, temperatures)
         np.save(result_base + ".pknn.npy", p_knn.astype(np.float32))
 
-        p_lm = np.exp(-val_losses)
+        # mixed in log space: in float32, exp(-loss) underflows to 0 for losses above ~103 (seen on Github)
+        log_p_lm = -val_losses.astype(np.float64)
         aggregated_losses = {}
         for i, k in enumerate(ks):
             for j, temperature in enumerate(temperatures):
+                with np.errstate(divide="ignore"):   # log(0) = -inf: no neighbor predicts the target
+                    log_p_knn = np.log(p_knn[i, j])
                 for lambda_ in lambdas:
                     if type(lambda_)==float and lambda_==0 and (k!=ks[0] or temperature!=temperatures[0]):
                         continue
-                    loss = -np.log(p_lm * (1-lambda_) + p_knn[i, j] * lambda_)
+                    with np.errstate(divide="ignore"):   # log(0) = -inf for lambda 0
+                        loss = -np.logaddexp(log_p_lm + np.log1p(-lambda_), log_p_knn + np.log(lambda_))
                     aggregated_losses[(k, temperature, lambda_)] = np.exp(np.mean(loss))
 
         with open(result_base + ".grid.json", "w") as f:

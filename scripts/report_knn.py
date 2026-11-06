@@ -71,7 +71,9 @@ def main(args):
             p_knn = np.asarray(p_knn[grid["ks"].index(k), grid["temperatures"].index(temperature)], dtype=np.float64)
             losses = np.load(os.path.join(args.output_dir, args.lm, split,
                                           "{}-{}-{}-loss.npy".format(args.subset, args.max_seq_length, args.stride)))
-            knn_losses = -np.log(np.exp(-losses) * (1 - lambda_) + p_knn * lambda_)
+            # in log space, as in main.py: exp(-loss) underflows in float32 for losses above ~103
+            with np.errstate(divide="ignore"):
+                knn_losses = -np.logaddexp(-losses.astype(np.float64) + np.log1p(-lambda_), np.log(p_knn) + np.log(lambda_))
 
             doc_ids = token_doc_ids(os.path.join(args.output_dir, "neoX", split, "{}-tokenized.pkl".format(args.subset)),
                                     lm.pad_token)

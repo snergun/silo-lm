@@ -153,5 +153,50 @@ Test perplexity by how much of each document is in the datastore (token 13-gram 
 
 ## Github
 
-Not prepared yet.
+Datastore 1024-512-[0K-400K]; val 1104184 positions, fit slice val[:991741] (89.8%), early stopping on the rest. Members: k=4096, τ=50.0 (chosen with λ on the fit slice). Neighbors: approximate (IVFPQ) scores.
+
+Test perplexity (Δ against the fixed kNN-LM, 2.742):
+
+| Method | test | Δ | +PCT test | Δ |
+|---|---:|---:|---:|---:|
+| Pythia-1.4B only | 2.804 | +2.3% | | |
+| kNN-LM as in scripts/main.py (k=4096, τ=50.0, λ=0.1, all of val) | 2.742 | -0.0% | | |
+| Fixed λ (kNN-LM, refit on fit slice) | 2.742 | +0.0% | 2.740 | -0.1% |
+| DAWIN (b, τ_m) | 2.709 | -1.2% | 2.698 | -1.6% |
+| DAWIN (b, τ_m, c·top-1 score) | 2.706 | -1.3% | 2.698 | -1.6% |
+| Adaptive linear (MLP) | 2.684 | -2.1% | 2.681 | -2.2% |
+| Non-linear | 2.682 | -2.2% | 2.683 | -2.2% |
+
+<details><summary>Fit / early-stop perplexity, best step, mean kNN weight</summary>
+
+| Run | fit | early-stop | test | best step | mean kNN weight (test) |
+|---|---:|---:|---:|---:|---:|
+| fixed | 2.396 | 2.332 | 2.742 | 0 | 0.110 |
+| pct | 2.393 | 2.329 | 2.740 | 384 | 0.119 |
+| dawin | 2.368 | 2.278 | 2.709 | 192 | 0.197 |
+| dawin+pct | 2.357 | 2.266 | 2.698 | 192 | 0.209 |
+| dawin_cov | 2.359 | 2.271 | 2.706 | 192 | 0.216 |
+| dawin_cov+pct | 2.352 | 2.263 | 2.698 | 192 | 0.219 |
+| adaptive | 2.342 | 2.247 | 2.684 | 3264 | 0.136 |
+| adaptive+pct | 2.339 | 2.246 | 2.681 | 3264 | 0.161 |
+| nonlinear | 2.336 | 2.245 | 2.682 | 5856 | – |
+| nonlinear+pct | 2.339 | 2.249 | 2.683 | 2112 | – |
+
+</details>
+
+Test perplexity by how much of each document is in the datastore (token 13-gram overlap; ensemble/overlap_breakdown.py). Δ is against the fixed kNN-LM in the same group; share = the group's part of the run's total NLL reduction over the fixed kNN-LM.
+
+| Run | <50% in datastore (88% of tokens): PPL | Δ | share | >=50% in datastore (12% of tokens): PPL | Δ | share |
+|---|---:|---:|---:|---:|---:|---:|
+| Pythia-1.4B only | 3.004 | +0.5% |  | 1.703 | +16.1% |  |
+| fixed | 2.990 | +0.0% |  | 1.467 | +0.0% |  |
+| pct | 2.990 | +0.0% | -27% | 1.454 | -0.9% | 127% |
+| dawin | 2.986 | -0.1% | 10% | 1.341 | -8.6% | 90% |
+| dawin+pct | 2.977 | -0.4% | 24% | 1.327 | -9.6% | 77% |
+| dawin_cov | 2.980 | -0.3% | 22% | 1.347 | -8.2% | 78% |
+| dawin_cov+pct | 2.975 | -0.5% | 27% | 1.332 | -9.2% | 73% |
+| adaptive | 2.965 | -0.8% | 34% | 1.308 | -10.8% | 66% |
+| adaptive+pct | 2.965 | -0.8% | 33% | 1.297 | -11.6% | 67% |
+| nonlinear | 2.962 | -0.9% | 37% | 1.308 | -10.8% | 63% |
+| nonlinear+pct | 2.965 | -0.8% | 33% | 1.301 | -11.3% | 67% |
 
