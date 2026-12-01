@@ -1,11 +1,16 @@
 """Train one LM + kNN combiner on the fit slice of val, early-stop on the rest of val, report test.
 
 Arms (ensemble/combiners.py): fixed (the kNN-LM chosen in prepare.py; nothing is trained), pct (piecewise
-temperatures on both members trained jointly with the fixed lambda; saves pct.pt), dawin, dawin_cov,
-adaptive, nonlinear. --pct PATH loads a pct.pt into the members, frozen.
+temperatures on both members trained jointly with the fixed lambda; saves pct.pt), lm_pct (a piecewise
+temperature on the LM alone, kNN ignored, same pieces / knots / optimizer as pct), knn_pct (a piecewise
+temperature on the kNN only, trained jointly with lambda through the kNN-LM mixture loss; the LM is
+untouched), dawin, dawin_cov, adaptive, nonlinear, and the baselines drozdov (per-bucket lambdas found
+by grid search, no gradient training; needs no seed) and he (needs ensemble/ngram_features.py). --pct
+PATH loads a pct.pt into the members, frozen (whichever member temperatures it holds).
 
 Writes {work}/out/pythia-1.4B/ensemble/{subset}/{name}/: metrics.json, test_nll.npy, best.pt
-(+ pct.pt for the pct arm), and .done last.
+(+ pct.pt for the pct, lm_pct and knn_pct arms), and .done last. The default name is arm[+pct], with
+-seed{s} appended for seeds other than 0 (seed 0 keeps the plain name of the original single-seed runs).
 
     PYTHONPATH=$REPO:$REPO/scripts python3 -m ensemble.train --work $WORK --subset Enron_Emails --last_idx 8 --arm adaptive
 """
@@ -18,12 +23,37 @@ import time
 import numpy as np
 import torch
 
-from ensemble.combiners import Members, Normalizer, build_head, head_forward, make_pct
+from ensemble.combiners import Drozdov, Members, Normalizer, build_head, head_forward, make_pct, target_logps
 from ensemble.data import Paths, Split, load_prep
 
 DEFAULTS = {  # arm: (lr, batch size); the pos_lm_v2 stage_b / pile_diverse recipe, and lr 0.008 for PCT
-    "fixed": (0.0, 2048), "pct": (8e-3, 1024), "dawin": (1e-2, 1024), "dawin_cov": (1e-2, 1024),
-    "adaptive": (1e-4, 1024), "nonlinear": (1e-4, 512)}
+    "fixed": (0.0, 2048), "pct": (8e-3, 1024), "lm_pct": (8e-3, 1024), "knn_pct": (8e-3, 1024), "dawin": (1e-2, 1024), "dawin_cov": (1e-2, 1024),
+    "adaptive": (1e-4, 1024), "nonlinear": (1e-4, 512),
+    # adaptive's feature ablations (combiners.ADAPTIVE_FEATURES), same recipe
+    "adaptive_dist": (1e-4, 1024), "adaptive_top3": (1e-4, 1024), "adaptive_ent": (1e-4, 1024),
+    "adaptive_dist_ent": (1e-4, 1024),
+    # baselines: drozdov is fitted by search; he uses pos_lm_v2's train_ar.sh lr (5e-4, no weight decay)
+    # with this repo's batch size (theirs was 64 there and 8000 in their feature sweep)
+    "drozdov": (0.0, 2048), "he": (5e-4, 1024)}
+WEIGHT_DECAY = {"he": 0.0}   # other AdamW arms: --weight_decay
+UNTRAINED = ["fixed", "drozdov"]   # no gradient steps
+
+def run_name(arm, pct, seed):
+    return arm + ("+pct" if pct else "") + ("-seed%d" % seed if seed else "")
+
+@torch.no_grad()
+def collect_terms(members, data, idx, batch_size):
+    """Per position: Drozdov's distance (-top-1 neighbor score / tau, float32) and the LM and kNN
+    target log-probs (float64), on the CPU."""
+    d, lm, knn = [], [], []
+    for start in range(0, len(idx), batch_size):
+        batch = data.batch(idx[start:start + batch_size], "cuda")
+        lm_logp, knn_p, feats = members(batch)
+        lm_t, knn_t = target_logps(lm_logp, knn_p, batch["targets"])
+        d.append(Drozdov.distance(feats).cpu())
+        lm.append(lm_t.double().cpu())
+        knn.append(knn_t.double().cpu())
+    return torch.cat(d), torch.cat(lm), torch.cat(knn)
 
 def pct_ranges(members, data, idx, n_rows=256):
     """Knot ranges for the PCTs: LM logits from their 0.1% quantile to their max, kNN scores / tau
@@ -65,12 +95,13 @@ def main(args):
     lr, batch_size = DEFAULTS[args.arm]
     lr = args.lr if args.lr is not None else lr
     batch_size = args.batch_size or batch_size
-    name = args.name or (args.arm + ("+pct" if args.pct else ""))
+    name = args.name or run_name(args.arm, args.pct, args.seed)
     out_dir = os.path.join(paths.out, name)
     os.makedirs(out_dir, exist_ok=True)
 
     t0 = time.time()
-    val = Split(paths, "val", k)
+    use_ngram = args.arm == "he"
+    val = Split(paths, "val", k, ngram=use_ngram)
     cut = prep["cut"]
     fit_idx, es_idx = torch.arange(cut), torch.arange(cut, len(val))
     print ("loaded val (%d positions; fit %d, early-stop %d) in %ds; k=%d tau=%s lambda=%s" % (
@@ -84,14 +115,27 @@ def main(args):
                       **{key + "_range": r for key, r in pct_ranges(members, val, fit_idx).items()}}
         members.pct_lm = make_pct(args.lm_pieces, *pct_config["lm_range"]).cuda()
         members.pct_knn = make_pct(args.knn_pieces, *pct_config["knn_range"]).cuda()
+    elif args.arm == "lm_pct":
+        assert not args.pct, "lm_pct fits its own LM temperature"
+        pct_config = {"lm_pieces": args.lm_pieces, "lm_range": pct_ranges(members, val, fit_idx)["lm"]}
+        members.pct_lm = make_pct(args.lm_pieces, *pct_config["lm_range"]).cuda()
+    elif args.arm == "knn_pct":
+        # through the mixture loss p = (1-lambda) p_LM + lambda p_kNN, which stays finite where no
+        # neighbor has the target (p_LM > 0); those positions give the kNN temperature no gradient
+        assert not args.pct, "knn_pct fits its own kNN temperature"
+        pct_config = {"knn_pieces": args.knn_pieces, "knn_range": pct_ranges(members, val, fit_idx)["knn"]}
+        members.pct_knn = make_pct(args.knn_pieces, *pct_config["knn_range"]).cuda()
     elif args.pct:
         saved = torch.load(args.pct)
         pct_config = saved["config"]
-        members.pct_lm = make_pct(pct_config["lm_pieces"], *pct_config["lm_range"]).cuda()
-        members.pct_knn = make_pct(pct_config["knn_pieces"], *pct_config["knn_range"]).cuda()
-        members.pct_lm.load_state_dict(saved["pct_lm"])
-        members.pct_knn.load_state_dict(saved["pct_knn"])
-        lambda_ = saved["lambda"]   # the lambda fitted jointly with these temperatures
+        # a pct.pt may hold either member's temperature or both (pct: both; lm_pct: LM; knn_pct: kNN)
+        for key in ["lm", "knn"]:
+            if "pct_" + key in saved:
+                pct = make_pct(pct_config[key + "_pieces"], *pct_config[key + "_range"]).cuda()
+                pct.load_state_dict(saved["pct_" + key])
+                setattr(members, "pct_" + key, pct)
+        if "lambda" in saved:
+            lambda_ = saved["lambda"]   # the lambda fitted jointly with these temperatures
         for p in members.parameters():
             p.requires_grad_(False)
     print ("PCT: %s" % (json.dumps(pct_config) if pct_config else "none"))
@@ -101,20 +145,42 @@ def main(args):
         sample = fit_idx[torch.randperm(len(fit_idx))[:65536]].sort().values
         normalizer.fit(torch.cat([members(val.batch(sample[s:s + 2048], "cuda"))[2]
                                   for s in range(0, len(sample), 2048)]))
-    head = build_head(args.arm, normalizer, lambda_, lm_topk=args.lm_topk).cuda()
+    head = build_head(args.arm, normalizer, lambda_, lm_topk=args.lm_topk, d_ctx=members.embed_out.size(1)).cuda()
+    eval_bs = batch_size if args.arm == "nonlinear" else 2048
+    baseline_info = None
+    if args.arm == "he":
+        # z-score statistics of its inputs, from the same fit-slice sample as the token features
+        with torch.no_grad():
+            x = []
+            for s in range(0, len(sample), 2048):
+                batch = val.batch(sample[s:s + 2048], "cuda")
+                lm_logp, _, feats = members(batch)
+                x.append(head.inputs(lm_logp, feats, batch))
+            head.input_norm.fit(torch.cat(x))
+        baseline_info = {"d_ctx": head.d_ctx, "groups": head.groups, "weight_decay": WEIGHT_DECAY["he"]}
+    elif args.arm == "drozdov":
+        fit_terms = collect_terms(members, val, fit_idx, eval_bs)
+        es_terms = collect_terms(members, val, es_idx, eval_bs)
+        table = head.fit(*fit_terms, *es_terms)
+        baseline_info = {"selection": table, "buckets": len(head.lambdas), "lambdas": head.lambdas.tolist(),
+                         "edges_distance": head.edges.tolist()}
+        print ("drozdov: %d buckets chosen on the early-stopping slice; lambdas %s" % (
+            len(head.lambdas), head.lambdas.tolist()))
+        for row in table:
+            print ("  %(buckets)3d buckets: fit ppl %(fit_ppl).4f, early-stop ppl %(es_ppl).4f" % row)
+        head.cuda()
 
     params = [p for p in list(head.parameters()) + list(members.parameters()) if p.requires_grad]
     print ("arm=%s: %d trainable parameters, lr=%g, batch size %d" % (
         args.arm, sum(p.numel() for p in params), lr, batch_size))
-    eval_bs = batch_size if args.arm == "nonlinear" else 2048
     history = []
     best = {"es": evaluate(members, head, val, es_idx, eval_bs), "step": 0,
             "state": copy.deepcopy({"head": head.state_dict(), "members": members.state_dict()})}
     print ("step 0: early-stop ppl %.4f" % best["es"]["ppl"])
 
-    if args.arm != "fixed":
-        opt = torch.optim.Adam(params, lr=lr) if args.arm == "pct" else \
-              torch.optim.AdamW(params, lr=lr, weight_decay=args.weight_decay)
+    if args.arm not in UNTRAINED:
+        opt = torch.optim.Adam(params, lr=lr) if args.arm in ["pct", "lm_pct", "knn_pct"] else \
+              torch.optim.AdamW(params, lr=lr, weight_decay=WEIGHT_DECAY.get(args.arm, args.weight_decay))
         step, bad, train_nll = 0, 0, []
         while step < args.max_steps and bad < args.patience:
             perm = fit_idx[torch.randperm(len(fit_idx))]
@@ -152,17 +218,38 @@ def main(args):
         torch.save({"config": pct_config, "pct_lm": members.pct_lm.state_dict(),
                     "pct_knn": members.pct_knn.state_dict(),
                     "lambda": float(torch.softmax(head.w.detach(), -1)[1])}, os.path.join(out_dir, "pct.pt"))
+    elif args.arm == "lm_pct":
+        torch.save({"config": pct_config, "pct_lm": members.pct_lm.state_dict()}, os.path.join(out_dir, "pct.pt"))
+    elif args.arm == "knn_pct":
+        torch.save({"config": pct_config, "pct_knn": members.pct_knn.state_dict(),
+                    "lambda": float(torch.softmax(head.w.detach(), -1)[1])}, os.path.join(out_dir, "pct.pt"))
 
     fit = evaluate(members, head, val, fit_idx, eval_bs)
     del val
-    test = Split(paths, "test", k)
+    test = Split(paths, "test", k, ngram=use_ngram)
     test_metrics, test_nll = evaluate(members, head, test, torch.arange(len(test)), eval_bs, return_nll=True)
     np.save(os.path.join(out_dir, "test_nll.npy"), test_nll)
+    if args.arm == "drozdov":
+        # their code buckets the evaluated split by its own percentiles; same lambdas, test's edges
+        d, lm_t, knn_t = collect_terms(members, test, torch.arange(len(test)), eval_bs)
+        b = len(head.lambdas)
+        edges = torch.from_numpy(np.percentile(d.double().numpy(), [100.0 * i / b for i in range(1, b)])).to(d.dtype)
+        idx = torch.tensor([Drozdov.GRID.index(round(l, 1)) for l in head.lambdas.tolist()])
+        bucket = torch.bucketize(d, edges, right=True)
+        nll = Drozdov.nll_grid(lm_t, knn_t).gather(1, idx[bucket].unsqueeze(1)).mean()
+        baseline_info["test_ppl_with_test_percentiles"] = float(nll.exp())
     metrics = {"subset": args.subset, "arm": args.arm, "pct": args.pct, "name": name, "k": k, "tau": tau,
                "lambda_init": lambda_, "lr": lr, "batch_size": batch_size, "seed": args.seed,
                "best_step": best["step"], "fit": fit, "early_stop": best["es"], "test": test_metrics,
                "test_lm_only_ppl": float(test.lm_loss.double().mean().exp()), "pct_config": pct_config,
                "history": history, "seconds": time.time() - t0}
+    if baseline_info is not None:
+        metrics[args.arm] = baseline_info
+    if args.arm == "lm_pct":
+        # the same LM log-probs recomputed from the hidden states, without the PCT: the like-for-like
+        # reference for this run (test_lm_only_ppl is scripts/main.py's cached loss)
+        metrics["test_lm_recomputed_ppl"] = evaluate(Members(members.embed_out, tau).cuda(), head, test,
+                                                     torch.arange(len(test)), eval_bs)["ppl"]
     overlap_path = paths.overlap("test")
     if overlap_path is not None:
         # test perplexity by how much of each document is duplicated in train (as scripts/report_knn.py)
@@ -173,7 +260,7 @@ def main(args):
         metrics["test_by_overlap"] = {
             g: {"n_tokens": int(m.sum()), "ppl": float(np.exp(test_nll[m].astype(np.float64).mean())),
                 "lm_only_ppl": float(np.exp(lm_nll[m].mean()))} for g, m in groups.items() if m.any()}
-    if args.arm in ["fixed", "pct"]:
+    if args.arm in ["fixed", "pct", "knn_pct"]:
         metrics["lambda"] = float(torch.softmax(head.w.detach(), -1)[1])
     if args.arm.startswith("dawin"):
         metrics["dawin"] = {key: v.detach().cpu().tolist() for key, v in head.named_parameters()}

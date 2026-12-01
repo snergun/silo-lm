@@ -56,6 +56,11 @@ class Paths(object):
     def cached(self, split, name):
         return os.path.join(self.cache, "{}_{}.npy".format(split, name))
 
+    @property
+    def ngram_done(self):
+        """Written last by ensemble/ngram_features.py ({split}_ngram_freq.npy, {split}_ngram_fert.npy)."""
+        return os.path.join(self.cache, "ngram.done")
+
 def load_embed(path):
     """encode writes the hidden states as a raw float16 memmap without an npy header."""
     n = os.path.getsize(path) // (2 * DIMENSION)
@@ -73,7 +78,7 @@ def split_at_doc_boundary(doc_starts, n, ratio):
 class Split(object):
     """One evaluation split held in CPU memory; rows are gathered per batch and moved to the GPU."""
 
-    def __init__(self, paths, split, k):
+    def __init__(self, paths, split, k, ngram=False):
         assert os.path.exists(os.path.join(paths.cache, split + ".done")), "run ensemble/prepare.py first"
         self.targets = torch.from_numpy(np.load(paths.cached(split, "targets")).astype(np.int64))
         self.lm_loss = torch.from_numpy(np.load(paths.cached(split, "lm_loss")))
@@ -83,15 +88,24 @@ class Split(object):
         self.knn_scores = torch.from_numpy(np.array(np.load(paths.cached(split, "knn_scores"), mmap_mode="r")[:, :k]))
         self.doc_starts = np.load(paths.cached(split, "doc_starts"))
         assert len(self.targets) == len(self.h) == len(self.knn_vals) == len(self.lm_loss)
+        self.ngram = {}
+        if ngram:   # (n, 4) datastore counts of the context's last 1..4 tokens, for He et al.'s features
+            assert os.path.exists(paths.ngram_done), "run ensemble/ngram_features.py first"
+            for name in ["freq", "fert"]:
+                self.ngram["ngram_" + name] = torch.from_numpy(np.load(paths.cached(split, "ngram_" + name)))
+                assert len(self.ngram["ngram_" + name]) == len(self.targets)
 
     def __len__(self):
         return len(self.targets)
 
     def batch(self, idx, device):
-        return {"h": self.h[idx].to(device, non_blocking=True),
-                "knn_vals": self.knn_vals[idx].to(device, non_blocking=True),
-                "knn_scores": self.knn_scores[idx].to(device, non_blocking=True),
-                "targets": self.targets[idx].to(device, non_blocking=True)}
+        out = {"h": self.h[idx].to(device, non_blocking=True),
+               "knn_vals": self.knn_vals[idx].to(device, non_blocking=True),
+               "knn_scores": self.knn_scores[idx].to(device, non_blocking=True),
+               "targets": self.targets[idx].to(device, non_blocking=True)}
+        for name, x in self.ngram.items():
+            out[name] = x[idx].to(device, non_blocking=True)
+        return out
 
 def load_prep(paths):
     with open(paths.prep) as f:

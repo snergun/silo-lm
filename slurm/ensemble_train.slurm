@@ -21,6 +21,9 @@
 #
 # For cc-news add SUBSET=cc-news,WORK=/work/nvme/bcyi/eergun/silo-knn-ccnews,LAST_IDX=9 to --export.
 # EXTRA_ARGS is appended to ensemble/train.py's arguments, e.g. EXTRA_ARGS="--batch_size 256".
+# SEED=s (default 0) seeds the run and names it arm[+pct]-seed{s} (seed 0: arm[+pct]); with USE_PCT=1
+# it loads that seed's PCT (pct-seed{s}/pct.pt; seed 0: pct/pct.pt). A task whose run already has .done
+# exits without training, so resubmitting a list is safe. slurm/submit_seeds.sh submits all of it.
 set -eo pipefail
 
 REPO=/work/nvme/bcyi/eergun/silo-lm
@@ -38,12 +41,22 @@ export PYTHONPATH=$REPO:$REPO/scripts
 cd "$WORK"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
+SEED=${SEED:-0}
+SUFFIX=""
+[ "$SEED" = "0" ] || SUFFIX="-seed$SEED"
 PCT_ARGS=""
+NAME=$ARM
 if [ "${USE_PCT:-0}" = "1" ]; then
-    [ -f "$OUT/pct/.done" ] || { echo "no finished pct run in $OUT/pct"; exit 1; }
-    PCT_ARGS="--pct $OUT/pct/pct.pt"
+    [ -f "$OUT/pct$SUFFIX/.done" ] || { echo "no finished pct run in $OUT/pct$SUFFIX"; exit 1; }
+    PCT_ARGS="--pct $OUT/pct$SUFFIX/pct.pt"
+    NAME="$ARM+pct"
 fi
-echo "$SUBSET: arm $ARM $PCT_ARGS"
+NAME="$NAME$SUFFIX"
+if [ -f "$OUT/$NAME/.done" ]; then
+    echo "$SUBSET: $NAME is already done"
+    exit 0
+fi
+echo "$SUBSET: arm $ARM seed $SEED -> $NAME $PCT_ARGS"
 t0=$(date +%s)
-python3 -m ensemble.train --work "$WORK" --subset "$SUBSET" --last_idx $LAST_IDX --arm $ARM $PCT_ARGS ${EXTRA_ARGS:-}
+python3 -m ensemble.train --work "$WORK" --subset "$SUBSET" --last_idx $LAST_IDX --arm $ARM --seed $SEED $PCT_ARGS ${EXTRA_ARGS:-}
 echo "train $ARM: $(( $(date +%s) - t0 ))s"
