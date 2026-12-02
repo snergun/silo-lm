@@ -1,0 +1,55 @@
+% LM-only ensembles on Pile domains (no kNN).
+% Source: /work/nvme/bcyi/eergun/pos_lm_v2_pile_diverse/results/pile_domains_raw_results.md
+%   (generated 2026-12-01); learned-combiner values rounded from the full-precision
+%   "test perplexity" lines in pos_lm_v2/log/{pile_diverse,pile_valfit}/*.out.
+% Static weights = each run's own fixed-linear baseline, logged to 4 decimals only.
+%   Two cells are x.xxx5 at 4 dp and so ambiguous at 3 dp; marked "% AMBIGUOUS" below.
+
+\begin{table}[htbp]
+    \caption{Ensembles of language models only (no $k$NN) on five Pile domains. Test token perplexity on the report half of each domain's Pile test selection; weights and combiners are fitted on the other half (90\% for training, 10\% for early stopping, split at document boundaries). Single training seed; on Wikipedia, seeds 0--2 of the ${\sim}$3B set give a sample std of at most 0.002. The ${\sim}$3B set is Pythia-2.8B, Mamba-2.8B, Mamba-2-2.7B and RWKV-4-3B, which share Pythia's tokenizer. Best single model: the strongest member on each domain. \textsuperscript{\dag}DaWin with its per-model bias and temperature fitted on held-out data. Bold: best within each group.}
+    \label{tab:pile_lm_ensemble}
+    \centering
+    \resizebox{\linewidth}{!}{%
+    \begin{tabular}{lccccc}
+        \toprule
+        \textbf{Method} & \textbf{Wikipedia} & \textbf{Github} & \textbf{StackExchange} & \textbf{ArXiv} & \textbf{PubMed Central} \\
+        \midrule
+        \multicolumn{6}{l}{\textit{4$\times$ Pythia-410m (random seeds)}} \\
+        Best single model & 10.484 & 3.093 & 5.972 & 5.163 & 5.867 \\
+        Static weights & 9.592 & 2.956 & 5.574 & 4.871 & 5.509 \\
+        Heuristic w/ ent.\ of each LM\textsuperscript{\dag} & 9.566 & 2.952 & 5.566 & 4.868 & 5.504 \\
+        Adaptive linear + ent.\ of each LM & 9.566 & \textbf{2.949} & 5.564 & 4.867 & 5.503 \\
+        Non-linear & \textbf{9.517} & 2.950 & \textbf{5.549} & \textbf{4.853} & \textbf{5.496} \\
+        \midrule
+        \multicolumn{6}{l}{\textit{Pythia-2.8B + Mamba-2.8B + Mamba-2-2.7B + RWKV-4-3B}} \\
+        Best single model & 6.877 & 2.409 & 4.415 & 3.969 & 4.467 \\
+        Static weights & 6.480 & 2.350 & 4.222 & 3.840 & 4.331 \\ % AMBIGUOUS: Wikipedia 6.4795 and Github 2.3495 at 4 dp
+        Heuristic w/ ent.\ of each LM\textsuperscript{\dag} & 6.449 & 2.334 & 4.208 & 3.832 & 4.326 \\
+        Adaptive linear + ent.\ of each LM & 6.446 & 2.328 & 4.201 & 3.829 & \textbf{4.323} \\
+        Non-linear & \textbf{6.428} & \textbf{2.324} & \textbf{4.178} & \textbf{3.818} & 4.380 \\
+        \bottomrule
+    \end{tabular}}
+\end{table}
+
+\begin{table}[htbp]
+    \caption{Ensembles of language models only (no $k$NN), fitted on Pile validation. Weights and combiners are fitted on a random sample of each domain's Pile validation documents (90\% for training, 10\% for early stopping, split at document boundaries) and reported on the full test selection, as test token perplexity. Single training seed. Members as in Table~\ref{tab:pile_lm_ensemble}. \textsuperscript{\dag}DaWin with its per-model bias and temperature fitted on held-out data. Bold: best within each group.}
+    \label{tab:pile_lm_ensemble_valfit}
+    \centering
+    \begin{tabular}{lccc}
+        \toprule
+        \textbf{Method} & \textbf{Wikipedia} & \textbf{ArXiv} & \textbf{PubMed Central} \\
+        \midrule
+        \multicolumn{4}{l}{\textit{4$\times$ Pythia-410m (random seeds)}} \\
+        Static weights & 9.531 & 4.287 & 5.409 \\
+        Heuristic w/ ent.\ of each LM\textsuperscript{\dag} & 9.505 & 4.283 & 5.405 \\
+        Adaptive linear + ent.\ of each LM & 9.500 & 4.282 & 5.404 \\
+        Non-linear & \textbf{9.450} & \textbf{4.271} & \textbf{5.390} \\
+        \midrule
+        \multicolumn{4}{l}{\textit{Pythia-2.8B + Mamba-2.8B + Mamba-2-2.7B + RWKV-4-3B}} \\
+        Static weights & 6.447 & 3.427 & 4.258 \\
+        Heuristic w/ ent.\ of each LM\textsuperscript{\dag} & 6.418 & 3.419 & 4.251 \\
+        Adaptive linear + ent.\ of each LM & 6.411 & 3.415 & 4.249 \\
+        Non-linear & \textbf{6.391} & \textbf{3.408} & \textbf{4.239} \\
+        \bottomrule
+    \end{tabular}
+\end{table}
